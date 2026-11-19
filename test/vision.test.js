@@ -25,7 +25,8 @@ test('joins lines and scales boxes', async () => {
   const { call, calls } = await run(wrap({ lines: [{ text: ' Q1 ', box_2d: [100, 50, 150, 900] }, { text: 'ans', box_2d: [200, 50, 250, 400] }] }))
   const r = await call()
   assert.equal(r.text, 'Q1\nans')
-  assert.deepEqual(r.lines[0].box, { top: 0.1, left: 0.05, bottom: 0.15, right: 0.9 })
+  // Same [text, x, y, w, h] page fractions as ocrLines.js, for marked script ink.
+  assert.deepEqual(r.lines, [['Q1', 0.05, 0.1, 0.85, 0.05], ['ans', 0.05, 0.2, 0.35, 0.05]])
   assert.equal(r.confidence, 0.8)
   assert.match(calls[0].url, /generateContent/)
   assert.equal(calls[0].opts.headers['x-goog-api-key'], 'k')
@@ -40,7 +41,7 @@ test('reads JSON wrapped in other text, drops bad boxes', async () => {
   const { call } = await run(wrap('here: {"lines":[{"text":"x","box_2d":[1,2]}]} done'))
   const r = await call()
   assert.equal(r.text, 'x')
-  assert.equal(r.lines[0].box, null)
+  assert.deepEqual(r.lines, [])
 })
 
 test('api error throws', async () => {
