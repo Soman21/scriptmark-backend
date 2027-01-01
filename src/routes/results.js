@@ -3,7 +3,8 @@ import express from 'express'
 import prisma from '../lib/prisma.js'
 import { notifyIfSessionConfirmed } from '../lib/notifications.js'
 import { requireAuth } from '../middleware/auth.js'
-import { scoreScriptAgainstGuide } from '../lib/groq.js'
+import { scoreScriptAgainstGuide, transcribeCalculationFromImage, describeDiagramFromImage, AI_DAILY_LIMIT } from '../lib/groq.js'
+import { lookAtQuestions, reviewDrawnAnswer, diagramText, pageTextsOf } from '../lib/visionLook.js'
 import { markFailures, recordFailure } from '../lib/markFailure.js'
 import { trimForMarking } from '../lib/trimScriptText.js'
 import { trackUsage, usageSummary } from '../lib/aiUsage.js'
@@ -41,7 +42,30 @@ router.post('/scripts/:scriptId/score', async (req, res) => {
 
     let results
     try {
-      const tracked = await trackUsage(() => scoreScriptAgainstGuide(trimForMarking(script.ocrText), guide.questions))
+      const tracked = await trackUsage(async () => {
+        // Same vision look as the marking run. A calculation or drawing seen
+        // before is reused from the saved answer; a part whose look failed
+        // or never ran is looked at now, on its own pages only.
+        const pages = await prisma.scriptPage.findMany({ where: { scriptId: script.id }, orderBy: { pageNumber: 'asc' } })
+        const before = await prisma.scriptAnswer.findMany({ where: { scriptId: script.id } })
+        const { extras, seenById } = await lookAtQuestions({
+          pages,
+          pageTexts: pageTextsOf(pages, script.ocrText),
+          questions: guide.questions,
+          saved: new Map(before.map((a) => [a.questionId, a])),
+          transcribe: transcribeCalculationFromImage,
+          describe: describeDiagramFromImage,
+          isDailyLimit: (err) => err.code === AI_DAILY_LIMIT,
+        })
+        const byId = new Map(guide.questions.map((q) => [q.id, q]))
+        const scored = await scoreScriptAgainstGuide(trimForMarking(script.ocrText), guide.questions, { extras })
+        return scored.map((r) => {
+          const seen = seenById.get(r.questionId)
+          const working = extras[r.questionId]?.working
+          const out = seen ? reviewDrawnAnswer(r, seen.labelled, byId.get(r.questionId)?.countBest) : r
+          return { ...out, ...(working ? { visionTranscript: working } : {}), ...(seen ? { diagramDescription: diagramText(seen) } : {}) }
+        })
+      })
       results = tracked.result
       console.log(`AI use for Remark of script ${script.id}: ${usageSummary(tracked.usage)}`)
     } catch (err) {
@@ -62,6 +86,8 @@ router.post('/scripts/:scriptId/score', async (req, res) => {
         remark: r.remark || null,
         confidence: r.confidence || null,
         extractedText: r.answerText || script.ocrText,
+        ...(r.visionTranscript ? { visionTranscript: r.visionTranscript } : {}),
+        ...(r.diagramDescription ? { diagramDescription: r.diagramDescription } : {}),
       }
 
       const answer = existing
