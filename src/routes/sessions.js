@@ -14,7 +14,8 @@ import { withDuplicateFlags, findDuplicates } from '../lib/duplicates.js'
 import { resultRow, RESULT_COLUMNS } from '../lib/resultRows.js'
 import { writeResultsPdf } from '../lib/pdfExport.js'
 import { extractStudentInfo, scoreScriptAgainstGuide, transcribeCalculationFromImage, describeDiagramFromImage, parseClassList, AI_DAILY_LIMIT } from '../lib/groq.js'
-import { checkGuideTotals, needsDiagramLook, capUnlabelledDrawing, bestTotal } from '../lib/markingPoints.js'
+import { checkGuideTotals } from '../lib/markingPoints.js'
+import { lookAtQuestions, reviewDrawnAnswer, diagramText, pageTextsOf, NO_LABELS } from '../lib/visionLook.js'
 import { mapLimit } from '../lib/mapLimit.js'
 import { trackUsage, usageSummary } from '../lib/aiUsage.js'
 import { matchRegNumber, mergeClassListEntries, normalizeRegNumber, findUnresolvedScripts } from '../lib/roster.js'
@@ -1188,21 +1189,6 @@ router.post('/:id/remark', requireRole('LECTURER', 'ADMIN'), requireMembership, 
   }
 })
 
-const NO_LABELS = 'No labels.'
-
-// A drawn answer is never auto accepted: confidence is capped at medium so
-// a lecturer always checks it. With labelled === false, points expecting a
-// labelled drawing are capped at the attempt mark (markingPoints.js).
-function reviewDrawnAnswer(r, labelled, countBest = null) {
-  const { breakdown, changed } = capUnlabelledDrawing(r.stepBreakdown, labelled)
-  const out = { ...r, confidence: r.confidence === 'high' ? 'medium' : r.confidence }
-  if (changed) {
-    out.stepBreakdown = breakdown
-    out.suggestedScore = bestTotal(breakdown.map((p) => p.awarded), countBest)
-  }
-  return out
-}
-
 async function remarkAnswers(answers, questions, session) {
   const byId = new Map(questions.map((q) => [q.id, q]))
   const touchedScripts = new Set()
@@ -1369,6 +1355,8 @@ function trimmedForMarking(text) {
 async function markScript(script, guide, session) {
   try {
     let ocrText = script.ocrText
+    // Each page's text, to find which pages a part is answered on.
+    let pageTexts = pageTextsOf(script.pages, script.ocrText)
 
     if (!ocrText) {
       const results = await mapLimit(script.pages, OCR_PAGES_AT_ONCE, async (page) => {
@@ -1385,7 +1373,7 @@ async function markScript(script, guide, session) {
         return result
       })
       console.log(`Pages read for script ${script.id}: ${pagesByModel(results)}`)
-      const pageTexts = results.map((r) => r.text || '')
+      pageTexts = results.map((r) => r.text || '')
       const confidenceSum = results.reduce((sum, r) => sum + r.confidence, 0)
       ocrText = pageTexts.join('\n\n--- page break ---\n\n')
       const avgConfidence = script.pages.length ? confidenceSum / script.pages.length : 0
@@ -1441,29 +1429,16 @@ async function markScript(script, guide, session) {
     // parts was marked twice (once from the OCR text, then again with the
     // whole script and the vision text), which cost one whole script
     // request per part. A vision failure just leaves the OCR text.
-    const pageImageUrls = script.pages.map((p) => p.imageUrl).filter(Boolean)
-    const extras = {}
-    const seenById = new Map()
-    for (const q of guide.questions.filter((x) => x.isCalculationHeavy)) {
-      try {
-        const working = await transcribeCalculationFromImage(pageImageUrls, { text: q.text, maxMarks: q.maxMarks })
-        if (working) extras[q.id] = { ...extras[q.id], working }
-      } catch (err) {
-        if (err.code === AI_DAILY_LIMIT) throw err
-        console.error(`Calculation heavy re transcription failed for question ${q.id}:`, err)
-      }
-    }
-    for (const q of guide.questions.filter(needsDiagramLook)) {
-      try {
-        const seen = await describeDiagramFromImage(pageImageUrls, q)
-        if (!seen?.present) continue
-        seenById.set(q.id, seen)
-        extras[q.id] = { ...extras[q.id], diagram: seen.description }
-      } catch (err) {
-        if (err.code === AI_DAILY_LIMIT) throw err
-        console.error(`Diagram reading failed for question ${q.id}:`, err)
-      }
-    }
+    // Only the pages where each part is answered are sent, at most 3 per
+    // request (see visionLook.js).
+    const { extras, seenById } = await lookAtQuestions({
+      pages: script.pages,
+      pageTexts,
+      questions: guide.questions,
+      transcribe: transcribeCalculationFromImage,
+      describe: describeDiagramFromImage,
+      isDailyLimit: (err) => err.code === AI_DAILY_LIMIT,
+    })
 
     const byId = new Map(guide.questions.map((q) => [q.id, q]))
     const results = (await scoreScriptAgainstGuide(trimmedForMarking(ocrText), guide.questions, { extras })).map((r) => {
@@ -1477,7 +1452,7 @@ async function markScript(script, guide, session) {
       return {
         ...out,
         ...(working ? { visionTranscript: working } : {}),
-        ...(seen ? { diagramDescription: seen.labelled === false ? `${NO_LABELS} ${seen.description}` : seen.description } : {}),
+        ...(seen ? { diagramDescription: diagramText(seen) } : {}),
       }
     })
 
