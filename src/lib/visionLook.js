@@ -3,18 +3,18 @@
 // images, because OCR mangles maths, cannot read a drawing and mixes a
 // table's columns.
 //
-// The Groq vision model takes at most 3 images per request. Before, every
-// page of the script was sent in one request, so any script longer than 3
-// pages was refused (400) and the part was marked from the OCR text alone.
-// Now the pages where the part is answered are found from the page text
-// and only those are sent, 3 at a time. When the part cannot be found in
-// the text, every page is still looked at, 3 pages per request, so no page
-// is left out.
+// The page where the part starts is found from the page text, and that
+// page and the next two are sent. When the part cannot be found in the
+// text, every page is looked at, as many per request as the vision model
+// takes (groq.js lookImageLimit), so no page is left out. A look that could
+// not be done sends the part to review instead of marking it quietly from
+// the text.
 
 import { needsDiagramLook, capUnlabelledDrawing, bestTotal } from './markingPoints.js'
 import { PAGE_BREAK } from './trimScriptText.js'
 
-export const VISION_MAX_IMAGES = Math.max(1, Number(process.env.GROQ_VISION_MAX_IMAGES) || 3)
+// Pages sent for a part found in the text: its first page and the next two.
+export const PART_PAGES = 3
 export const NO_LABELS = 'No labels.'
 
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -61,10 +61,10 @@ export function findPartPage(pageTexts, q) {
 
 // The groups of pages (indices) to look at, in the order to try them. Only
 // pages with an image count.
-export function pageWindows(pageTexts, q, imageIndexes, max = VISION_MAX_IMAGES) {
+export function pageWindows(pageTexts, q, imageIndexes, max = PART_PAGES) {
   const start = findPartPage(pageTexts, q)
   if (start >= 0) {
-    const from = imageIndexes.filter((i) => i >= start).slice(0, max)
+    const from = imageIndexes.filter((i) => i >= start).slice(0, PART_PAGES)
     if (from.length) return { found: true, windows: [from] }
   }
   const windows = []
@@ -92,15 +92,17 @@ const label = (q) => `${q.number ?? ''}${q.subLabel ? `(${String(q.subLabel).rep
 // saved: Map questionId -> { visionTranscript, diagramDescription } from
 // answers already saved, reused without a new vision call.
 // transcribe / describe: the groq.js vision calls (passed in for tests).
-// Returns { extras, seenById } as markScript uses them. A daily limit
-// error is passed on so the run pauses; any other failure leaves the OCR
-// text for that part, as before.
-export async function lookAtQuestions({ pages, pageTexts, questions, saved = new Map(), transcribe, describe, isDailyLimit = () => false }) {
+// maxImages: pages per request when scanning every page.
+// Returns { extras, seenById, unchecked } as markScript uses them;
+// unchecked holds the ids of parts whose look could not be done on every
+// page it needed. A daily limit error is passed on so the run pauses.
+export async function lookAtQuestions({ pages, pageTexts, questions, saved = new Map(), transcribe, describe, isDailyLimit = () => false, maxImages = () => PART_PAGES }) {
   const extras = {}
   const seenById = new Map()
+  const unchecked = new Set()
   const urls = pages.map((p) => p?.imageUrl || null)
   const imageIndexes = urls.map((u, i) => (u ? i : -1)).filter((i) => i >= 0)
-  if (!imageIndexes.length) return { extras, seenById }
+  if (!imageIndexes.length) return { extras, seenById, unchecked }
 
   for (const q of questions.filter((x) => x.isCalculationHeavy)) {
     const before = saved.get(q.id)?.visionTranscript
@@ -108,20 +110,26 @@ export async function lookAtQuestions({ pages, pageTexts, questions, saved = new
       extras[q.id] = { ...extras[q.id], working: before }
       continue
     }
-    const { found, windows } = pageWindows(pageTexts, q, imageIndexes)
+    const { found, windows } = pageWindows(pageTexts, q, imageIndexes, maxImages())
+    let failed = false
+    let done = false
     for (const idx of windows) {
       try {
         console.log(`Calculation look for question ${label(q)}: ${pageList(idx)}${found ? '' : ' (part not found in text)'}`)
         const working = await transcribe(idx.map((i) => urls[i]), { text: q.text, maxMarks: q.maxMarks })
+        if (working == null) failed = true
         if (working) {
           extras[q.id] = { ...extras[q.id], working }
+          done = true
           break
         }
       } catch (err) {
         if (isDailyLimit(err)) throw err
+        failed = true
         console.error(`Calculation heavy re transcription failed for question ${q.id}:`, err)
       }
     }
+    if (failed && !done) unchecked.add(q.id)
   }
 
   for (const q of questions.filter(needsDiagramLook)) {
@@ -132,22 +140,26 @@ export async function lookAtQuestions({ pages, pageTexts, questions, saved = new
       extras[q.id] = { ...extras[q.id], diagram: before }
       continue
     }
-    const { found, windows } = pageWindows(pageTexts, q, imageIndexes)
+    const { found, windows } = pageWindows(pageTexts, q, imageIndexes, maxImages())
+    let failed = false
     for (const idx of windows) {
       try {
         console.log(`Drawing look for question ${label(q)}: ${pageList(idx)}${found ? '' : ' (part not found in text)'}`)
         const seen = await describe(idx.map((i) => urls[i]), q)
+        if (seen == null) failed = true
         if (!seen?.present) continue
         seenById.set(q.id, seen)
         extras[q.id] = { ...extras[q.id], diagram: seen.description }
         break
       } catch (err) {
         if (isDailyLimit(err)) throw err
+        failed = true
         console.error(`Diagram reading failed for question ${q.id}:`, err)
       }
     }
+    if (failed && !seenById.has(q.id)) unchecked.add(q.id)
   }
-  return { extras, seenById }
+  return { extras, seenById, unchecked }
 }
 
 // A drawn answer is never auto accepted: confidence is capped at medium so
@@ -166,4 +178,14 @@ export function reviewDrawnAnswer(r, labelled, countBest = null) {
 // What is saved with the answer, so re marking reuses it.
 export function diagramText(seen) {
   return seen.labelled === false ? `${NO_LABELS} ${seen.description}` : seen.description
+}
+
+export const NOT_CHECKED = 'Page images not checked.'
+
+// A part whose look could not be done was marked from the text alone, so
+// it goes to a lecturer: confidence low (never auto accepted, the script
+// shows for review) and a short note in the reasoning.
+export function reviewUnchecked(r) {
+  const reasoning = String(r.reasoning || '')
+  return { ...r, confidence: 'low', reasoning: reasoning.includes(NOT_CHECKED) ? reasoning : `${reasoning} (${NOT_CHECKED})`.trim() }
 }

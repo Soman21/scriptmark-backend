@@ -3,8 +3,8 @@ import express from 'express'
 import prisma from '../lib/prisma.js'
 import { notifyIfSessionConfirmed } from '../lib/notifications.js'
 import { requireAuth } from '../middleware/auth.js'
-import { scoreScriptAgainstGuide, transcribeCalculationFromImage, describeDiagramFromImage, AI_DAILY_LIMIT } from '../lib/groq.js'
-import { lookAtQuestions, reviewDrawnAnswer, diagramText, pageTextsOf } from '../lib/visionLook.js'
+import { scoreScriptAgainstGuide, transcribeCalculationFromImage, describeDiagramFromImage, lookImageLimit, AI_DAILY_LIMIT } from '../lib/groq.js'
+import { lookAtQuestions, reviewDrawnAnswer, reviewUnchecked, diagramText, pageTextsOf } from '../lib/visionLook.js'
 import { markFailures, recordFailure } from '../lib/markFailure.js'
 import { trimForMarking } from '../lib/trimScriptText.js'
 import { trackUsage, usageSummary } from '../lib/aiUsage.js'
@@ -48,7 +48,7 @@ router.post('/scripts/:scriptId/score', async (req, res) => {
         // or never ran is looked at now, on its own pages only.
         const pages = await prisma.scriptPage.findMany({ where: { scriptId: script.id }, orderBy: { pageNumber: 'asc' } })
         const before = await prisma.scriptAnswer.findMany({ where: { scriptId: script.id } })
-        const { extras, seenById } = await lookAtQuestions({
+        const { extras, seenById, unchecked } = await lookAtQuestions({
           pages,
           pageTexts: pageTextsOf(pages, script.ocrText),
           questions: guide.questions,
@@ -56,13 +56,15 @@ router.post('/scripts/:scriptId/score', async (req, res) => {
           transcribe: transcribeCalculationFromImage,
           describe: describeDiagramFromImage,
           isDailyLimit: (err) => err.code === AI_DAILY_LIMIT,
+          maxImages: lookImageLimit,
         })
         const byId = new Map(guide.questions.map((q) => [q.id, q]))
         const scored = await scoreScriptAgainstGuide(trimForMarking(script.ocrText), guide.questions, { extras })
         return scored.map((r) => {
           const seen = seenById.get(r.questionId)
           const working = extras[r.questionId]?.working
-          const out = seen ? reviewDrawnAnswer(r, seen.labelled, byId.get(r.questionId)?.countBest) : r
+          const drawn = seen ? reviewDrawnAnswer(r, seen.labelled, byId.get(r.questionId)?.countBest) : r
+          const out = unchecked.has(r.questionId) ? reviewUnchecked(drawn) : drawn
           return { ...out, ...(working ? { visionTranscript: working } : {}), ...(seen ? { diagramDescription: diagramText(seen) } : {}) }
         })
       })

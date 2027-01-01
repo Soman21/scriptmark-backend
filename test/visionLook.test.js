@@ -92,3 +92,32 @@ test('page texts fall back to the script text split at page breaks', () => {
   assert.deepEqual(pageTextsOf(pages, 'one\n\n--- page break ---\n\ntwo'), ['one', 'two'])
   assert.deepEqual(pageTextsOf([{ ocrText: 'a' }, { ocrText: '' }], 'x'), ['a', ''])
 })
+
+test('a failed look marks the part unchecked; looked but not there does not', async () => {
+  const q = { id: 'd', number: '2', text: 'Draw a block diagram', steps: [] }
+  const c = { id: 'c', number: '3', text: 'Calculate', isCalculationHeavy: true }
+  const failed = await lookAtQuestions({ pages: pages16, pageTexts: [], questions: [q, c], transcribe: async () => null, describe: async () => null })
+  assert.deepEqual([...failed.unchecked].sort(), ['c', 'd'])
+  const none = await lookAtQuestions({ pages: pages16, pageTexts: [], questions: [q, c], transcribe: async () => '', describe: async () => ({ present: false }) })
+  assert.equal(none.unchecked.size, 0)
+  // One group failed, a later one found it: checked.
+  let n = 0
+  const later = await lookAtQuestions({ pages: pages16, pageTexts: [], questions: [q], transcribe: async () => '', describe: async () => (++n === 1 ? null : { present: true, labelled: true, description: 'x' }) })
+  assert.equal(later.unchecked.size, 0)
+})
+
+test('an unchecked part goes to review with a note', async () => {
+  const { reviewUnchecked, NOT_CHECKED } = await import('../src/lib/visionLook.js')
+  const r = reviewUnchecked({ confidence: 'high', reasoning: 'Good answer.' })
+  assert.equal(r.confidence, 'low')
+  assert.equal(r.reasoning, `Good answer. (${NOT_CHECKED})`)
+  assert.equal(reviewUnchecked(r).reasoning, r.reasoning)
+})
+
+test('scanning covers every page with the limit given', async () => {
+  const sent = []
+  const q = { id: 'd', number: '9', text: 'Draw a block diagram', steps: [] }
+  await lookAtQuestions({ pages: pages16, pageTexts: [], questions: [q], transcribe: async () => '', describe: async (u) => { sent.push(u); return { present: false } }, maxImages: () => 8 })
+  assert.deepEqual(sent.map((u) => u.length), [8, 8])
+  assert.equal(sent.flat().length, 16)
+})

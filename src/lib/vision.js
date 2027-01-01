@@ -20,7 +20,7 @@ const PROMPT = [
   'If the page has no writing, reply {"lines":[]}.',
 ].join(' ')
 
-async function toImage(input) {
+export async function toImage(input) {
   if (Buffer.isBuffer(input)) return { data: input, mimeType: sniffMime(input) }
   const res = await fetch(input)
   if (!res.ok) throw new Error(`Could not download page image (${res.status})`)
