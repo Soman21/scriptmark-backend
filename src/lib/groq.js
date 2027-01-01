@@ -70,17 +70,62 @@ function counted(res, info) {
   }
 }
 
-// When MODEL's daily allowance is expected back (ms since epoch). Until
-// then scoring goes straight to the backup instead of asking MODEL first.
-let primaryBackAt = 0
-
-function scoringModel() {
-  return FALLBACK_MODEL && Date.now() < primaryBackAt ? FALLBACK_MODEL : MODEL
+// The models marking can use, best first:
+//  1. Groq gpt-oss-120b, the main model;
+//  2. the same gpt-oss-120b on Cloudflare Workers AI, when it is set up
+//     (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, the same keys as the
+//     assistants). Cloudflare has its own free daily allowance, so when
+//     Groq's 120b runs out for the day, marking stays on the full model.
+//     Set CLOUDFLARE_MARKING=0 to leave it out;
+//  3. Groq gpt-oss-20b, the backup, whose marks are labelled BACKUP_NOTE.
+// Each model has its own daily allowance. When one runs out, marking moves
+// to the next one that still has some, and pauses only when none has.
+function scoringTiers() {
+  const tiers = [{ service: 'groq', model: MODEL }]
+  if (cloudflareUrl() && process.env.CLOUDFLARE_MARKING !== '0') tiers.push({ service: 'cloudflare', model: CLOUDFLARE_MODEL })
+  if (FALLBACK_MODEL) tiers.push({ service: 'groq', model: FALLBACK_MODEL, backup: true })
+  return tiers
 }
+
+// When each model is expected back (ms since epoch), keyed "service|model".
+// Until then marking goes straight past it instead of asking it first.
+const backAt = new Map()
+const tierKey = (t) => `${t.service}|${t.model}`
+
+function tierOut(t, now = Date.now()) {
+  return (backAt.get(tierKey(t)) || 0) > now
+}
+
+// The first model that is not out, or null when all are.
+function scoringTier() {
+  return scoringTiers().find((t) => !tierOut(t)) || null
+}
+
+function setOut(t, ms, why) {
+  backAt.set(tierKey(t), Date.now() + ms)
+  const next = scoringTier()
+  console.warn(`${why} on ${t.service} ${t.model}; ${next ? `scoring with ${next.service} ${next.model}` : 'no marking model left'} until ${new Date(Date.now() + ms).toISOString()}`)
+}
+
+// Cloudflare's free allowance resets at 00:00 UTC.
+export function msToUtcMidnight(now = Date.now()) {
+  const d = new Date(now)
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) - now
+}
+
+// Cloudflare's "daily free allocation used up" error (code 3036, HTTP 429).
+export function cloudflareDailyLimit(status, errText) {
+  return status === 429 && /\b3036\b|daily free allocation|neurons/i.test(String(errText || ''))
+}
+
+// How long Cloudflare is skipped after an error that is not the daily
+// limit (busy, 5xx, a network fault): the request goes on to the next
+// model at once, and Cloudflare is tried again after this.
+const CLOUDFLARE_PAUSE_MS = 10 * 60 * 1000
 
 // Only for tests.
 export function resetScoringModel() {
-  primaryBackAt = 0
+  backAt.clear()
 }
 
 // "Please try again in 1h18m59.04s" in ms, with no upper cap.
@@ -461,39 +506,69 @@ async function scoreOnce(ocrText, questions, options = {}) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const isLast = attempt === maxAttempts
     const pending = questions.filter((q) => !done.has(q.id))
-    const model = scoringModel()
-    const res = counted(await fetch(GROQ_API_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: scoringPromptFor(pending, userPromptFor(ocrText, pending, options.extras)) },
-          { role: 'user', content: userPromptFor(ocrText, pending, options.extras) },
-        ],
-        ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
-        // TRIAL: how long gpt-oss thinks before answering ("low", "medium"
-        // or "high"). Its thinking counts against the same token limits.
-        // Unset means Groq's default (medium), as before.
-        ...(reasoningEffort(options) ? { reasoning_effort: reasoningEffort(options) } : {}),
-        temperature: 0.2,
-      }),
-    }), { service: 'groq', model, job: options.job || 'marking' })
+    const tier = scoringTier()
+    if (!tier) {
+      // Every marking model is out for the day: pause the run (Resume).
+      const err = lastError || new Error('Every marking model has used its daily allowance.')
+      err.code = AI_DAILY_LIMIT
+      throw err
+    }
+    const { model } = tier
+    const cf = tier.service === 'cloudflare'
+    let res
+    try {
+      res = counted(await fetch(cf ? cloudflareUrl() : GROQ_API_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cf ? process.env.CLOUDFLARE_API_TOKEN : process.env.GROQ_API_KEY}`,
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: scoringPromptFor(pending, userPromptFor(ocrText, pending, options.extras)) },
+            { role: 'user', content: userPromptFor(ocrText, pending, options.extras) },
+          ],
+          // JSON mode is Groq's; Cloudflare gets the same instruction in the
+          // prompt and the JSON is picked out of its reply.
+          ...(jsonMode && !cf ? { response_format: { type: 'json_object' } } : {}),
+          // TRIAL: how long gpt-oss thinks before answering ("low", "medium"
+          // or "high"). Its thinking counts against the same token limits.
+          // Unset means Groq's default (medium), as before.
+          ...(reasoningEffort(options) && !cf ? { reasoning_effort: reasoningEffort(options) } : {}),
+          // Cloudflare stops a reply at 256 tokens unless told otherwise.
+          ...(cf ? { max_tokens: CLOUDFLARE_MARKING_MAX_TOKENS } : {}),
+          temperature: 0.2,
+        }),
+      }), { service: tier.service, model, job: options.job || 'marking' })
+    } catch (err) {
+      if (!cf) throw err
+      // Cloudflare could not be reached: this request goes on to the next model.
+      lastError = err
+      setOut(tier, CLOUDFLARE_PAUSE_MS, `Cloudflare failed (${err.message})`)
+      attempt--
+      continue
+    }
 
     if (!res.ok) {
       const errText = await res.text()
-      lastError = new Error(`Groq API error (${res.status}): ${errText}`)
-      // Out of the day's allowance: retrying within seconds cannot help, so
-      // say so straight away and let the marking run pause.
+      lastError = new Error(`${cf ? 'Cloudflare AI' : 'Groq API'} error (${res.status}): ${errText}`)
+      if (cf && res.status !== 413) {
+        // Out of today's allowance: skip Cloudflare until 00:00 UTC. Any
+        // other refusal (busy, a fault, a bad key): skip it for a while.
+        // Either way the same request goes to the next model at once,
+        // without using up an attempt.
+        if (cloudflareDailyLimit(res.status, errText)) setOut(tier, msToUtcMidnight(), 'Daily limit reached')
+        else setOut(tier, CLOUDFLARE_PAUSE_MS, `Cloudflare answered ${res.status}`)
+        attempt--
+        continue
+      }
+      // Out of the day's allowance: retrying within seconds cannot help.
+      // Move to the next model and send this same request again, without
+      // using up an attempt; with none left, the marking run pauses.
       if (res.status === 429 && /per day/i.test(errText)) {
-        // The main model is out for today: switch to the backup and send
-        // this same request again, without using up an attempt.
-        if (model === MODEL && FALLBACK_MODEL) {
-          primaryBackAt = Date.now() + Math.max(groqWaitFullMs(errText) ?? 60 * 60 * 1000, 60 * 1000)
-          console.warn(`Daily limit reached on ${MODEL}; scoring with ${FALLBACK_MODEL} until ${new Date(primaryBackAt).toISOString()}`)
+        setOut(tier, Math.max(groqWaitFullMs(errText) ?? 60 * 60 * 1000, 60 * 1000), 'Daily limit reached')
+        if (scoringTier()) {
           attempt--
           continue
         }
@@ -545,7 +620,7 @@ async function scoreOnce(ocrText, questions, options = {}) {
       }
       const content = data.choices?.[0]?.message?.content
       if (!content) throw new Error('Groq returned an empty response.')
-      const parsed = JSON.parse(jsonMode ? content : jsonFrom(content))
+      const parsed = JSON.parse(jsonMode && !cf ? content : jsonFrom(content))
       if (!Array.isArray(parsed.results)) throw new Error('Groq response has no "results" array.')
       rawResults = parsed.results
     } catch (err) {
@@ -557,7 +632,7 @@ async function scoreOnce(ocrText, questions, options = {}) {
     }
 
     const checked = validateScoreResults(rawResults, pending)
-    if (model !== MODEL) {
+    if (tier.backup) {
       for (const r of checked.results) r.reasoning = `${r.reasoning || ''} (${BACKUP_NOTE})`.trim()
     }
     // Problems name the question they belong to; a question none of them
@@ -1619,6 +1694,10 @@ const ASSISTANT_TOOLS = [
 // allowance is used up, the request goes to Groq's backup model instead.
 const CLOUDFLARE_MODEL = process.env.CLOUDFLARE_AI_MODEL || '@cf/openai/gpt-oss-120b'
 const CLOUDFLARE_MAX_TOKENS = 4096
+// Marking replies are longer (several parts, each point with a reason) and
+// gpt-oss thinks first; only the tokens used count against the allowance.
+const CLOUDFLARE_MARKING_MAX_TOKENS = Number(process.env.CLOUDFLARE_MARKING_MAX_TOKENS) || 8192
+const CLOUDFLARE_TIER = { service: 'cloudflare', model: CLOUDFLARE_MODEL }
 
 function cloudflareUrl() {
   const account = process.env.CLOUDFLARE_ACCOUNT_ID
@@ -1631,7 +1710,7 @@ function cloudflareUrl() {
 // message. Which service answered is in message.servedBy, for the logs.
 export async function assistantChat(body) {
   const url = cloudflareUrl()
-  if (url) {
+  if (url && !tierOut(CLOUDFLARE_TIER)) {
     try {
       const res = await fetch(url, {
         method: 'POST',
@@ -1642,7 +1721,11 @@ export async function assistantChat(body) {
       })
       if (!res.ok) {
         recordUsage({ service: 'cloudflare', model: CLOUDFLARE_MODEL, job: 'assistant', refused: true })
-        throw new Error(`Cloudflare AI error (${res.status}): ${await res.text()}`)
+        const errText = await res.text()
+        // The allowance is shared with marking: once it is spent, marking
+        // and the assistants skip Cloudflare until 00:00 UTC.
+        if (cloudflareDailyLimit(res.status, errText)) backAt.set(tierKey(CLOUDFLARE_TIER), Date.now() + msToUtcMidnight())
+        throw new Error(`Cloudflare AI error (${res.status}): ${errText}`)
       }
       const data = await res.json()
       recordUsage({ service: 'cloudflare', model: CLOUDFLARE_MODEL, job: 'assistant', data })

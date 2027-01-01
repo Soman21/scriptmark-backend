@@ -41,7 +41,9 @@ Create a `.env` file in this folder with:
 | `GEMINI_RPM` | Optional. Requests a minute per Gemini model for page reading and looks (default 10, `off` turns spacing off). Set it to the free limit AI Studio shows for the reading model |
 | `GROQ_API_KEY` | From Groq console |
 | `CLOUDFLARE_ACCOUNT_ID` | Optional. Cloudflare dashboard, Account ID. The assistants and examiner's report then run on Cloudflare Workers AI and leave Groq's allowance to marking |
-| `CLOUDFLARE_API_TOKEN` | Optional, with the above. A token with the Workers AI permission |
+| `CLOUDFLARE_API_TOKEN` | Optional, with the above. A token with the Workers AI permission. Marking also uses Cloudflare's gpt-oss-120b as its second choice, after Groq's 120b and before Groq's 20b backup |
+| `CLOUDFLARE_MARKING` | Optional. Set to `0` to keep Cloudflare for the assistants only |
+| `CLOUDFLARE_MARKING_MAX_TOKENS` | Optional. Longest marking reply from Cloudflare, default 8192 |
 
 ## 4. Install and migrate
 ```bash
