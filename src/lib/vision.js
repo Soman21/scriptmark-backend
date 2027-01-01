@@ -38,6 +38,17 @@ function cleanBox(box) {
   return { top: a / 1000, left: b / 1000, bottom: c / 1000, right: d / 1000 }
 }
 
+const r4 = (n) => Math.round(n * 10000) / 10000
+
+// Same shape as ocrLines.js, [[text, x, y, w, h], ...] as page fractions,
+// so marked script ink is placed the same way it was with Google Vision.
+// Lines without a usable box are left out of the positions, not the text.
+export function toOcrLines(read) {
+  return read
+    .filter((l) => l.box && l.box.right > l.box.left && l.box.bottom > l.box.top)
+    .map((l) => [l.text, r4(l.box.left), r4(l.box.top), r4(l.box.right - l.box.left), r4(l.box.bottom - l.box.top)])
+}
+
 function parseLines(raw) {
   let parsed
   try {
@@ -110,8 +121,9 @@ export async function extractTextFromImage(imageUrl, options = {}) {
   const raw = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || ''
   if (!raw) return { text: '', confidence: 0, lines: [] }
 
-  const lines = parseLines(raw)
-  const text = lines.map((l) => l.text).join('\n').trim()
+  const read = parseLines(raw)
+  const text = read.map((l) => l.text).join('\n').trim()
+  const lines = toOcrLines(read)
   // Gemini gives no confidence score, so a fixed middling value is used and
   // the page still goes to review like any other read.
   return { text, confidence: text ? 0.8 : 0, lines }
