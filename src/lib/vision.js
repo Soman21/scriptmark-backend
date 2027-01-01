@@ -3,6 +3,7 @@
 // and adds `lines` with a box per line, so marked script ink can be placed.
 
 import { recordUsage } from './aiUsage.js'
+import { paceGemini, holdGemini, resetGeminiPace } from './geminiPace.js'
 
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models'
 const DEFAULT_MODEL = 'gemini-3.5-flash'
@@ -11,6 +12,26 @@ const DEFAULT_MODEL = 'gemini-3.5-flash'
 // Flash-Lite is Google's model for document parsing and reads images.
 // GEMINI_OCR_FALLBACK_MODEL=none turns the fallback off.
 const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite'
+
+const LINES_SCHEMA = {
+  type: 'object',
+  properties: {
+    lines: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          text: { type: 'string' },
+          box_2d: { type: 'array', items: { type: 'integer' } },
+        },
+        required: ['text'],
+      },
+    },
+  },
+  required: ['lines'],
+}
+// Set false once the API refuses the structured reply field.
+let schemaOn = process.env.GEMINI_OCR_SCHEMA !== 'off'
 
 const PROMPT = [
   'Read all the writing on this page of a handwritten exam script, top to bottom.',
@@ -54,20 +75,40 @@ export function toOcrLines(read) {
     .map((l) => [l.text, r4(l.box.left), r4(l.box.top), r4(l.box.right - l.box.left), r4(l.box.bottom - l.box.top)])
 }
 
-function parseLines(raw) {
-  let parsed
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
+// Reads the reply's lines. Returns null when the reply cannot be read at
+// all. A reply that is not valid JSON (for example a quote in the student's
+// writing left unescaped, or a reply cut off at the output limit) is
+// salvaged line by line: every complete {"text": ..., "box_2d": [...]}
+// entry is kept.
+export function parseLines(raw) {
+  const tidy = (list) =>
+    list.map((l) => ({ text: String(l?.text ?? '').trim(), box: cleanBox(l?.box_2d) })).filter((l) => l.text)
+  const tryJson = (str) => {
+    try {
+      return JSON.parse(str)
+    } catch {
+      return undefined
+    }
+  }
+  let parsed = tryJson(raw)
+  if (parsed === undefined) {
     const start = raw.indexOf('{')
     const end = raw.lastIndexOf('}')
-    if (start < 0 || end <= start) throw new Error('Gemini reply was not JSON')
-    parsed = JSON.parse(raw.slice(start, end + 1))
+    if (start >= 0 && end > start) parsed = tryJson(raw.slice(start, end + 1))
   }
-  const list = Array.isArray(parsed?.lines) ? parsed.lines : []
-  return list
-    .map((l) => ({ text: String(l?.text ?? '').trim(), box: cleanBox(l?.box_2d) }))
-    .filter((l) => l.text)
+  if (parsed !== undefined) return tidy(Array.isArray(parsed?.lines) ? parsed.lines : [])
+  // Salvage: each entry starts with "text": and ends at its box, or at the
+  // next entry. Inner quotes are kept as written.
+  const out = []
+  const entry = /"text"\s*:\s*"([\s\S]*?)"\s*(?:,\s*"box_2d"\s*:\s*\[([^\]]*)\])?\s*}\s*(?=,\s*{|\]|$)/g
+  for (const m of raw.matchAll(entry)) {
+    const text = m[1].replace(/\\n/g, ' ').replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+    const box = m[2] ? m[2].split(',').map((n) => Number(n.trim())) : null
+    out.push({ text, box_2d: box })
+  }
+  if (out.length) return tidy(out)
+  if (/"lines"\s*:\s*\[\s*\]/.test(raw)) return []
+  return null
 }
 
 // Gemini answers 429 when the minute's allowance is used and 503 when it is
@@ -114,26 +155,50 @@ function modelsLeft(now = Date.now()) {
 // Only for tests.
 export function resetReadingModels() {
   spentUntil.clear()
+  resetGeminiPace()
+  schemaOn = process.env.GEMINI_OCR_SCHEMA !== 'off'
 }
 
-async function readWith(model, request, apiKey, sleep) {
-  for (let attempt = 1; ; attempt++) {
+// Per minute waits do not use up a try: the page waits with every other
+// page for that model (geminiPace.js). Only errors that may not clear
+// count, up to MAX_TRIES; at most MAX_MINUTE_WAITS per minute waits.
+const MAX_MINUTE_WAITS = 12
+
+async function readWith(model, buildRequest, apiKey, sleep) {
+  let waits = 0
+  for (let attempt = 1; ; ) {
+    await paceGemini(model, { sleep })
     const res = await fetch(`${API_BASE}/${model}:generateContent`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-      body: request,
+      body: buildRequest(),
     })
     if (res.ok) return res
     const body = await res.text().catch(() => '')
     recordUsage({ service: 'gemini', model, job: 'page reading', refused: true })
     const err = new Error(`Gemini ${res.status}: ${body.slice(0, 300)}`)
+    err.status = res.status
     if (res.status === 429 && /per ?day/i.test(body)) {
       err.code = AI_DAILY_LIMIT
       throw err
     }
+    // The structured reply format was refused: read without it from now on.
+    if (res.status === 400 && schemaOn && /responseFormat|response_format|Unknown name|Invalid JSON payload/i.test(body)) {
+      schemaOn = false
+      console.warn(`Page reading: ${model} refused the reply format, reading without it`)
+      continue
+    }
+    if (res.status === 429 && waits < MAX_MINUTE_WAITS) {
+      waits++
+      const ms = geminiWaitMs(body) ?? 15000
+      holdGemini(model, ms)
+      console.warn(`Page reading waits ${Math.round(ms / 1000)}s for Gemini ${model} per minute limit (${waits} of ${MAX_MINUTE_WAITS})`)
+      continue
+    }
     if (!RETRYABLE.has(res.status) || attempt >= MAX_TRIES) throw err
-    console.warn(`Page reading waits for Gemini ${model} (${res.status}), try ${attempt + 1} of ${MAX_TRIES}`)
-    await sleep(geminiWaitMs(body) ?? Math.min(2000 * 2 ** (attempt - 1), 30000))
+    attempt++
+    console.warn(`Page reading waits for Gemini ${model} (${res.status}), try ${attempt} of ${MAX_TRIES}`)
+    await sleep(geminiWaitMs(body) ?? Math.min(2000 * 2 ** (attempt - 2), 30000))
   }
 }
 
@@ -164,45 +229,54 @@ export async function extractTextFromImage(imageUrl, options = {}) {
   // Optional: GEMINI_OCR_THINKING=minimal|low|medium|high. Unset keeps each
   // model's own default. Thinking tokens count as output.
   const thinking = (process.env.GEMINI_OCR_THINKING || '').trim().toLowerCase()
-  const request = JSON.stringify({
-    contents: [
-      {
-        parts: [
-          { text: PROMPT },
-          { inline_data: { mime_type: image.mimeType, data: image.data.toString('base64') } },
-        ],
-      },
-    ],
+  const data64 = image.data.toString('base64')
+  // Structured output (a JSON schema) makes Gemini return valid JSON, so a
+  // quote in the student's writing is escaped instead of breaking the
+  // reply. If the API refuses the field, reading goes on without it.
+  const buildRequest = () => JSON.stringify({
+    contents: [{ parts: [{ text: PROMPT }, { inline_data: { mime_type: image.mimeType, data: data64 } }] }],
     generationConfig: {
       temperature: 0,
-      responseMimeType: 'application/json',
+      ...(schemaOn
+        ? { responseFormat: { text: { mimeType: 'APPLICATION_JSON', schema: LINES_SCHEMA } } }
+        : { responseMimeType: 'application/json' }),
       ...(thinking ? { thinkingConfig: { thinkingLevel: thinking } } : {}),
     },
   })
 
-  let res
+  // A reply that cannot be read is asked for again, up to twice.
+  let read = null
   let model
-  for (;;) {
-    model = models[0]
-    try {
-      res = await readWith(model, request, apiKey, sleep)
-      break
-    } catch (err) {
-      if (err.code !== AI_DAILY_LIMIT) throw err
-      spentUntil.set(model, Date.now() + msToPacificMidnight())
-      models = modelsLeft()
-      if (!models.length) throw err
-      console.warn(`Page reading: ${model} daily limit reached, switching to ${models[0]}`)
+  let finish = ''
+  for (let tries = 1; ; tries++) {
+    let res
+    for (;;) {
+      model = models[0]
+      try {
+        res = await readWith(model, buildRequest, apiKey, sleep)
+        break
+      } catch (err) {
+        if (err.code !== AI_DAILY_LIMIT) throw err
+        spentUntil.set(model, Date.now() + msToPacificMidnight())
+        models = modelsLeft()
+        if (!models.length) throw err
+        console.warn(`Page reading: ${model} daily limit reached, switching to ${models[0]}`)
+      }
     }
+    const data = await res.json()
+    recordUsage({ service: 'gemini', model, job: 'page reading', data })
+    finish = data?.candidates?.[0]?.finishReason || ''
+    const raw = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || ''
+    if (!raw) return { text: '', confidence: 0, lines: [], model }
+    read = parseLines(raw)
+    if (read) break
+    if (tries >= 3) throw new Error(`Page reading failed: reply could not be read (${model}${finish ? `, ${finish}` : ''})`)
+    console.warn(`Page reading: ${model} reply could not be read${finish ? ` (${finish})` : ''}, asking again (${tries + 1} of 3)`)
   }
-  const data = await res.json()
-  recordUsage({ service: 'gemini', model, job: 'page reading', data })
-  const raw = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || ''
-  if (!raw) return { text: '', confidence: 0, lines: [], model }
 
-  const read = parseLines(raw)
   const text = read.map((l) => l.text).join('\n').trim()
   const lines = toOcrLines(read)
+  if (finish === 'MAX_TOKENS') console.warn(`Page reading: ${model} reply was cut off at the output limit; kept ${read.length} line(s)`)
   // Gemini gives no confidence score, so a fixed middling value is used and
   // the page still goes to review like any other read.
   return { text, confidence: text ? 0.8 : 0, lines, model }

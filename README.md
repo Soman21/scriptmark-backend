@@ -38,6 +38,7 @@ Create a `.env` file in this folder with:
 | `SUPABASE_SECRET_KEY` | From step 2 |
 | `GEMINI_API_KEY` | Gemini API key from Google AI Studio, used to read page images. Optional `GEMINI_OCR_MODEL` changes the model (default `gemini-3.5-flash`). `GEMINI_OCR_FALLBACK_MODEL` reads pages when that model's daily free limit is spent (default `gemini-3.5-flash-lite`, `none` turns it off). Optional `GEMINI_OCR_THINKING` (`minimal`, `low`, `medium`, `high`) |
 | `GEMINI_LOOK_MODEL` | Optional. Model for the drawing, table and calculation look before marking (default `gemini-3.5-flash-lite`, up to `GEMINI_LOOK_MAX_IMAGES` pages per request, default 8). `none` sends every look to Groq. Groq looks use `GROQ_VISION_MAX_IMAGES` (default 2, max 3) and `GROQ_VISION_MAX_TOKENS` (default 900, max 1000) to fit the free tier |
+| `GEMINI_RPM` | Optional. Requests a minute per Gemini model for page reading and looks (default 10, `off` turns spacing off). Set it to the free limit AI Studio shows for the reading model |
 | `GROQ_API_KEY` | From Groq console |
 | `CLOUDFLARE_ACCOUNT_ID` | Optional. Cloudflare dashboard, Account ID. The assistants and examiner's report then run on Cloudflare Workers AI and leave Groq's allowance to marking |
 | `CLOUDFLARE_API_TOKEN` | Optional, with the above. A token with the Workers AI permission |

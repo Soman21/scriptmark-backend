@@ -1363,7 +1363,16 @@ async function markScript(script, guide, session) {
         // A page already read in a run that paused keeps its text, so Resume
         // does not spend the allowance reading it again.
         if (page.ocrText != null) return { text: page.ocrText, confidence: page.ocrConfidence ?? 0, model: 'saved' }
-        const result = await extractTextFromImage(page.imageUrl)
+        // One page that cannot be read does not stop the others: they are
+        // read and saved, and the script is flagged below.
+        let result
+        try {
+          result = await extractTextFromImage(page.imageUrl)
+        } catch (err) {
+          if (err.code === AI_DAILY_LIMIT) throw err
+          console.error(`Page reading failed for script ${script.id} page ${page.pageNumber}: ${err.message}`)
+          return { text: '', confidence: 0, model: 'failed', failed: true, pageNumber: page.pageNumber }
+        }
         await prisma.scriptPage.update({
           where: { id: page.id },
           // The line positions come in the same reply; kept for the marked
@@ -1373,6 +1382,10 @@ async function markScript(script, guide, session) {
         return result
       })
       console.log(`Pages read for script ${script.id}: ${pagesByModel(results)}`)
+      // Never mark a script with a page's text missing: flag it, keep the
+      // pages read, and Mark reads only the missing ones again.
+      const unread = results.filter((r) => r.failed).map((r) => r.pageNumber)
+      if (unread.length) throw new Error(`Page reading failed for page${unread.length === 1 ? '' : 's'} ${unread.join(', ')}`)
       pageTexts = results.map((r) => r.text || '')
       const confidenceSum = results.reduce((sum, r) => sum + r.confidence, 0)
       ocrText = pageTexts.join('\n\n--- page break ---\n\n')
