@@ -7,7 +7,7 @@ import { notify, sessionManagerIds } from '../lib/notifications.js'
 import { logActivity } from '../lib/activity.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { uploadScriptImage } from '../lib/supabaseStorage.js'
-import { extractTextFromImage } from '../lib/vision.js'
+import { extractTextFromImage, pagesByModel } from '../lib/vision.js'
 import { extractTextFromDocument } from '../lib/docParse.js'
 import { trimForMarking, trimSummary } from '../lib/trimScriptText.js'
 import { withDuplicateFlags, findDuplicates } from '../lib/duplicates.js'
@@ -1372,6 +1372,9 @@ async function markScript(script, guide, session) {
 
     if (!ocrText) {
       const results = await mapLimit(script.pages, OCR_PAGES_AT_ONCE, async (page) => {
+        // A page already read in a run that paused keeps its text, so Resume
+        // does not spend the allowance reading it again.
+        if (page.ocrText != null) return { text: page.ocrText, confidence: page.ocrConfidence ?? 0, model: 'saved' }
         const result = await extractTextFromImage(page.imageUrl)
         await prisma.scriptPage.update({
           where: { id: page.id },
@@ -1381,6 +1384,7 @@ async function markScript(script, guide, session) {
         })
         return result
       })
+      console.log(`Pages read for script ${script.id}: ${pagesByModel(results)}`)
       const pageTexts = results.map((r) => r.text || '')
       const confidenceSum = results.reduce((sum, r) => sum + r.confidence, 0)
       ocrText = pageTexts.join('\n\n--- page break ---\n\n')

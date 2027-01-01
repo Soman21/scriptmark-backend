@@ -6,6 +6,11 @@ import { recordUsage } from './aiUsage.js'
 
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models'
 const DEFAULT_MODEL = 'gemini-3.5-flash'
+// Used when the main model's daily free allowance is spent. Free limits are
+// counted per model, so a second model gives a second daily allowance.
+// Flash-Lite is Google's model for document parsing and reads images.
+// GEMINI_OCR_FALLBACK_MODEL=none turns the fallback off.
+const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite'
 
 const PROMPT = [
   'Read all the writing on this page of a handwritten exam script, top to bottom.',
@@ -67,8 +72,9 @@ function parseLines(raw) {
 
 // Gemini answers 429 when the minute's allowance is used and 503 when it is
 // busy. Both clear by themselves, so the page waits and is read again
-// instead of the script being flagged. A daily limit cannot clear soon, so
-// it is passed on as AI_DAILY_LIMIT and the marking run pauses (Resume).
+// instead of the script being flagged. A daily limit cannot clear soon: the
+// page moves to the fallback model, and only when every model has used its
+// day is AI_DAILY_LIMIT passed on so the marking run pauses (Resume).
 const RETRYABLE = new Set([429, 500, 502, 503, 504])
 const MAX_TRIES = 5
 export const AI_DAILY_LIMIT = 'AI_DAILY_LIMIT'
@@ -79,12 +85,85 @@ export function geminiWaitMs(body) {
   return m ? Math.min(Math.ceil(Number(m[1]) * 1000) + 500, 60000) : null
 }
 
+// Daily limits reset at midnight Pacific time (Gemini rate limits page).
+export function msToPacificMidnight(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles', hourCycle: 'h23', hour: 'numeric', minute: 'numeric', second: 'numeric',
+  }).formatToParts(now)
+  const get = (t) => Number(parts.find((p) => p.type === t)?.value || 0)
+  const left = 86400 - (get('hour') * 3600 + get('minute') * 60 + get('second'))
+  return Math.max(left, 60) * 1000
+}
+
+// model -> time its daily allowance comes back. Kept in server memory, so
+// the pages after the first refusal go straight to the next model instead
+// of being refused again.
+const spentUntil = new Map()
+
+export function readingModels() {
+  const main = process.env.GEMINI_OCR_MODEL || DEFAULT_MODEL
+  const fallbackEnv = (process.env.GEMINI_OCR_FALLBACK_MODEL || '').trim()
+  const fallback = fallbackEnv.toLowerCase() === 'none' ? '' : fallbackEnv || DEFAULT_FALLBACK_MODEL
+  return fallback && fallback !== main ? [main, fallback] : [main]
+}
+
+function modelsLeft(now = Date.now()) {
+  return readingModels().filter((m) => !(spentUntil.get(m) > now))
+}
+
+// Only for tests.
+export function resetReadingModels() {
+  spentUntil.clear()
+}
+
+async function readWith(model, request, apiKey, sleep) {
+  for (let attempt = 1; ; attempt++) {
+    const res = await fetch(`${API_BASE}/${model}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+      body: request,
+    })
+    if (res.ok) return res
+    const body = await res.text().catch(() => '')
+    recordUsage({ service: 'gemini', model, job: 'page reading', refused: true })
+    const err = new Error(`Gemini ${res.status}: ${body.slice(0, 300)}`)
+    if (res.status === 429 && /per ?day/i.test(body)) {
+      err.code = AI_DAILY_LIMIT
+      throw err
+    }
+    if (!RETRYABLE.has(res.status) || attempt >= MAX_TRIES) throw err
+    console.warn(`Page reading waits for Gemini ${model} (${res.status}), try ${attempt + 1} of ${MAX_TRIES}`)
+    await sleep(geminiWaitMs(body) ?? Math.min(2000 * 2 ** (attempt - 1), 30000))
+  }
+}
+
+// Which model read which pages, for the log:
+// "pages 1-10 gemini-3.5-flash; pages 11-16 gemini-3.5-flash-lite"
+export function pagesByModel(results) {
+  const runs = []
+  results.forEach((r, i) => {
+    const model = r.model || 'unknown'
+    const last = runs[runs.length - 1]
+    if (last && last.model === model) last.end = i + 1
+    else runs.push({ model, start: i + 1, end: i + 1 })
+  })
+  return runs.map((r) => `${r.start === r.end ? `page ${r.start}` : `pages ${r.start}-${r.end}`} ${r.model}`).join('; ')
+}
+
 export async function extractTextFromImage(imageUrl, options = {}) {
   const sleep = options.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
   const apiKey = process.env.GEMINI_API_KEY
   if (!apiKey) throw new Error('GEMINI_API_KEY is not set')
-  const model = process.env.GEMINI_OCR_MODEL || DEFAULT_MODEL
+  let models = modelsLeft()
+  if (!models.length) {
+    const err = new Error(`Gemini daily limit reached for ${readingModels().join(' and ')}`)
+    err.code = AI_DAILY_LIMIT
+    throw err
+  }
   const image = await toImage(imageUrl)
+  // Optional: GEMINI_OCR_THINKING=minimal|low|medium|high. Unset keeps each
+  // model's own default. Thinking tokens count as output.
+  const thinking = (process.env.GEMINI_OCR_THINKING || '').trim().toLowerCase()
   const request = JSON.stringify({
     contents: [
       {
@@ -94,37 +173,37 @@ export async function extractTextFromImage(imageUrl, options = {}) {
         ],
       },
     ],
-    generationConfig: { temperature: 0, responseMimeType: 'application/json' },
+    generationConfig: {
+      temperature: 0,
+      responseMimeType: 'application/json',
+      ...(thinking ? { thinkingConfig: { thinkingLevel: thinking } } : {}),
+    },
   })
 
   let res
-  for (let attempt = 1; ; attempt++) {
-    res = await fetch(`${API_BASE}/${model}:generateContent`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-      body: request,
-    })
-    if (res.ok) break
-    const body = await res.text().catch(() => '')
-    recordUsage({ service: 'gemini', model, job: 'page reading', refused: true })
-    const err = new Error(`Gemini ${res.status}: ${body.slice(0, 300)}`)
-    if (res.status === 429 && /per ?day/i.test(body)) {
-      err.code = AI_DAILY_LIMIT
-      throw err
+  let model
+  for (;;) {
+    model = models[0]
+    try {
+      res = await readWith(model, request, apiKey, sleep)
+      break
+    } catch (err) {
+      if (err.code !== AI_DAILY_LIMIT) throw err
+      spentUntil.set(model, Date.now() + msToPacificMidnight())
+      models = modelsLeft()
+      if (!models.length) throw err
+      console.warn(`Page reading: ${model} daily limit reached, switching to ${models[0]}`)
     }
-    if (!RETRYABLE.has(res.status) || attempt >= MAX_TRIES) throw err
-    console.warn(`Page reading waits for Gemini (${res.status}), try ${attempt + 1} of ${MAX_TRIES}`)
-    await sleep(geminiWaitMs(body) ?? Math.min(2000 * 2 ** (attempt - 1), 30000))
   }
   const data = await res.json()
   recordUsage({ service: 'gemini', model, job: 'page reading', data })
   const raw = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || ''
-  if (!raw) return { text: '', confidence: 0, lines: [] }
+  if (!raw) return { text: '', confidence: 0, lines: [], model }
 
   const read = parseLines(raw)
   const text = read.map((l) => l.text).join('\n').trim()
   const lines = toOcrLines(read)
   // Gemini gives no confidence score, so a fixed middling value is used and
   // the page still goes to review like any other read.
-  return { text, confidence: text ? 0.8 : 0, lines }
+  return { text, confidence: text ? 0.8 : 0, lines, model }
 }
