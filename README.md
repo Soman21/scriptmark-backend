@@ -36,7 +36,7 @@ Create a `.env` file in this folder with:
 | `PORT` | `4000` |
 | `SUPABASE_URL` | `https://[your-project-ref].supabase.co` |
 | `SUPABASE_SECRET_KEY` | From step 2 |
-| `GEMINI_API_KEY` | Gemini API key from Google AI Studio, used to read page images. Optional `GEMINI_OCR_MODEL` changes the model |
+| `GEMINI_API_KEY` | Gemini API key from Google AI Studio, used to read page images. Optional `GEMINI_OCR_MODEL` changes the model (default `gemini-3.5-flash`). `GEMINI_OCR_FALLBACK_MODEL` reads pages when that model's daily free limit is spent (default `gemini-3.5-flash-lite`, `none` turns it off). Optional `GEMINI_OCR_THINKING` (`minimal`, `low`, `medium`, `high`) |
 | `GROQ_API_KEY` | From Groq console |
 | `CLOUDFLARE_ACCOUNT_ID` | Optional. Cloudflare dashboard, Account ID. The assistants and examiner's report then run on Cloudflare Workers AI and leave Groq's allowance to marking |
 | `CLOUDFLARE_API_TOKEN` | Optional, with the above. A token with the Workers AI permission |
