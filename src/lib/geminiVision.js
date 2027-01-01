@@ -10,6 +10,7 @@
 // GEMINI_LOOK_MODEL=none sends every look to Groq as before.
 
 import { recordUsage } from './aiUsage.js'
+import { paceGemini, holdGemini } from './geminiPace.js'
 import { toImage, geminiWaitMs, msToPacificMidnight, AI_DAILY_LIMIT } from './vision.js'
 
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models'
@@ -63,6 +64,8 @@ export async function geminiVisionJson(systemPrompt, texts, imageUrls, options =
   if (Buffer.byteLength(body) > MAX_REQUEST_BYTES) throw new Error(`Gemini look request too large (${imageUrls.length} images)`)
 
   for (let attempt = 1; ; attempt++) {
+    // Shares the per minute pace with page reading when both use one model.
+    await paceGemini(model, { sleep })
     const res = await fetch(`${API_BASE}/${model}:generateContent`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
@@ -91,6 +94,7 @@ export async function geminiVisionJson(systemPrompt, texts, imageUrls, options =
       throw err
     }
     if (!RETRYABLE.has(res.status) || attempt >= MAX_TRIES) throw err
+    if (res.status === 429) holdGemini(model, geminiWaitMs(errText) ?? 15000)
     console.warn(`Look waits for Gemini ${model} (${res.status}), try ${attempt + 1} of ${MAX_TRIES}`)
     await sleep(geminiWaitMs(errText) ?? Math.min(2000 * 2 ** (attempt - 1), 30000))
   }

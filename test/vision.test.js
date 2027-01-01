@@ -1,6 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
+// Spacing between requests is tested in geminiPace.test.js.
+process.env.GEMINI_RPM = 'off'
+const round = (ms) => Math.round(ms / 100) * 100
+
 const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0])
 
 async function run(reply, status = 200) {
@@ -61,7 +65,7 @@ test('a busy reply waits and reads the page again', async () => {
   const { extractTextFromImage } = await import('../src/lib/vision.js')
   const r = await extractTextFromImage(png, { sleep: async (ms) => waits.push(ms) })
   assert.equal(r.text, 'hi')
-  assert.deepEqual(waits, [2000, 3500])
+  assert.deepEqual(waits.map(round), [2000, 3500])
 })
 
 const daily = (model) => ({ ok: false, status: 429, text: async () => `Quota exceeded: GenerateRequestsPerDayPerProjectPerModel-FreeTier ${model}` })
@@ -125,7 +129,7 @@ test('a per minute 429 still waits on the same model', async () => {
   const r = await extractTextFromImage(png, { sleep: async (ms) => waits.push(ms) })
   assert.equal(r.model, 'gemini-3.5-flash')
   assert.deepEqual(urls, ['gemini-3.5-flash', 'gemini-3.5-flash'])
-  assert.deepEqual(waits, [2500])
+  assert.deepEqual(waits.map(round), [2500])
 })
 
 test('fallback can be set or turned off', async () => {
@@ -178,4 +182,67 @@ test('time to Pacific midnight', async () => {
   const { msToPacificMidnight } = await fresh()
   // 13:51 UTC on 1 Jan is 05:51 in Los Angeles, so 18h09m left.
   assert.equal(msToPacificMidnight(new Date('2027-01-01T13:51:00Z')), (18 * 3600 + 9 * 60) * 1000)
+})
+
+test('a reply with an unescaped quote is salvaged line by line', async () => {
+  const { parseLines } = await fresh()
+  // The live failure: a quote in the student's writing was not escaped.
+  const raw = '{"lines":[\n{"text":"Q1 (a) A DBMS is","box_2d":[10,20,30,900]},\n{"text":"called a "database" system","box_2d":[40,20,60,900]}\n]}'
+  assert.throws(() => JSON.parse(raw))
+  const read = parseLines(raw)
+  assert.deepEqual(read.map((l) => l.text), ['Q1 (a) A DBMS is', 'called a "database" system'])
+  assert.ok(read[1].box)
+})
+
+test('a reply cut off at the output limit keeps its complete lines', async () => {
+  const { parseLines } = await fresh()
+  const raw = '{"lines":[{"text":"one","box_2d":[1,2,3,4]},{"text":"two","box_2d":[5,6,7,8]},{"text":"thr'
+  assert.deepEqual(parseLines(raw).map((l) => l.text), ['one', 'two'])
+  assert.equal(parseLines('nothing here'), null)
+  assert.deepEqual(parseLines('{"lines":[]}'), [])
+})
+
+test('an unreadable reply is asked for again', async () => {
+  const { extractTextFromImage } = await fresh()
+  const replies = [wrap('not json at all'), wrap({ lines: [{ text: 'ok' }] })]
+  let calls = 0
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => { calls++; return replies.shift() } })
+  const r = await extractTextFromImage(png, { sleep: async () => {} })
+  assert.equal(r.text, 'ok')
+  assert.equal(calls, 2)
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => wrap('still not json') })
+  await assert.rejects(extractTextFromImage(png, { sleep: async () => {} }), /Page reading failed: reply could not be read/)
+})
+
+test('asks for the JSON schema reply, and reads on without it if refused', async () => {
+  const { extractTextFromImage } = await fresh()
+  const bodies = []
+  let first = true
+  globalThis.fetch = async (url, opts) => {
+    bodies.push(JSON.parse(opts.body))
+    if (first) {
+      first = false
+      return { ok: false, status: 400, text: async () => 'Invalid JSON payload received. Unknown name "responseFormat"' }
+    }
+    return { ok: true, status: 200, json: async () => wrap({ lines: [{ text: 'x' }] }) }
+  }
+  const r = await extractTextFromImage(png, { sleep: async () => {} })
+  assert.equal(r.text, 'x')
+  assert.equal(bodies[0].generationConfig.responseFormat.text.mimeType, 'APPLICATION_JSON')
+  assert.equal(bodies[0].generationConfig.responseFormat.text.schema.required[0], 'lines')
+  assert.equal(bodies[1].generationConfig.responseFormat, undefined)
+  assert.equal(bodies[1].generationConfig.responseMimeType, 'application/json')
+})
+
+test('per minute 429s wait without using up the 5 tries', async () => {
+  const { extractTextFromImage } = await fresh()
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    if (calls <= 8) return { ok: false, status: 429, text: async () => 'GenerateRequestsPerMinutePerProjectPerModel {"retryDelay": "1s"}' }
+    return { ok: true, status: 200, json: async () => wrap({ lines: [{ text: 'read' }] }) }
+  }
+  const r = await extractTextFromImage(png, { sleep: async () => {} })
+  assert.equal(r.text, 'read')
+  assert.equal(calls, 9)
 })
