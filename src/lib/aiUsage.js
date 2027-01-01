@@ -75,6 +75,19 @@ export function usageToday() {
   return { date: today.date, rows: [...today.rows.values()] }
 }
 
+// Cloudflare counts its free allowance in neurons, not tokens: 10,000 a
+// day, reset at 00:00 UTC. Neurons per million tokens, from Cloudflare's
+// Workers AI pricing page (checked 1 Jan 2027).
+const NEURONS_PER_M = {
+  '@cf/openai/gpt-oss-120b': { input: 31818, output: 68182 },
+  '@cf/openai/gpt-oss-20b': { input: 18182, output: 27273 },
+}
+
+export function neuronsFor(row) {
+  const rate = NEURONS_PER_M[row.model]
+  return rate ? Math.round((row.input * rate.input + row.output * rate.output) / 1e6) : null
+}
+
 // "groq openai/gpt-oss-120b marking: 3 calls (1 refused), 21,400 in, 3,100 out; ..."
 export function usageSummary(rows) {
   if (!rows?.length) return 'no AI calls'
@@ -83,7 +96,7 @@ export function usageSummary(rows) {
   const totalOut = rows.reduce((s, r) => s + r.output, 0)
   const calls = rows.reduce((s, r) => s + r.calls, 0)
   const parts = rows.map(
-    (r) => `${r.service} ${r.model} ${r.job}: ${r.calls} call${r.calls === 1 ? '' : 's'}${r.refused ? ` (${r.refused} refused)` : ''}, ${n(r.input)} in, ${n(r.output)} out`
+    (r) => `${r.service} ${r.model} ${r.job}: ${r.calls} call${r.calls === 1 ? '' : 's'}${r.refused ? ` (${r.refused} refused)` : ''}, ${n(r.input)} in, ${n(r.output)} out${r.service === 'cloudflare' && neuronsFor(r) != null ? ` (about ${n(neuronsFor(r))} neurons)` : ''}`
   )
   return `${calls} calls, ${n(totalIn)} in, ${n(totalOut)} out. ${parts.join('; ')}`
 }
