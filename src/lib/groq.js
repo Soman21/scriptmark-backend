@@ -4,6 +4,7 @@
 
 import { pickRegNumber, sureRegNumber } from './roster.js'
 import { geminiChat, geminiConfigured } from './geminiText.js'
+import { geminiVisionJson, geminiLookReady, GEMINI_LOOK_MAX_IMAGES } from './geminiVision.js'
 import { cleanCourseCode, cleanAcademicSession, cleanSemester } from './frontPage.js'
 import { cleanPoints, needsDiagramLook, roundQuarter, pointResult, attemptMark, bestTotal, countBestFrom, applyPrintedMarks } from './markingPoints.js'
 import { mapLimit } from './mapLimit.js'
@@ -779,9 +780,10 @@ export function validateScoreResults(rawResults, questions) {
 // imageUrls: array of page image URLs covering (at least) the pages this
 // question's answer appears on. questionContext: { text, maxMarks } for the
 // question being re transcribed, so the model knows what it's looking for.
-// Returns the re transcribed text, or null if nothing usable came back —
-// callers should fall back to the original OCR text in that case rather than
-// treating a null as an empty answer.
+// Returns the re transcribed text, '' when the pages were looked at and hold
+// nothing for this question, or null when the look could not be done.
+// Either way the caller keeps the OCR text; null also sends the part to
+// review.
 export async function transcribeCalculationFromImage(imageUrls, questionContext) {
   if (!Array.isArray(imageUrls) || imageUrls.length === 0) return null
 
@@ -811,60 +813,122 @@ Respond with ONLY a JSON object of this exact shape, nothing else:
 
   // Waits and tries again when the vision model is busy, like the drawing
   // look; a daily limit pauses the run instead of leaving the OCR text.
-  const parsed = await visionJson(systemPrompt, userContent, { job: 'calculation look', retries: 3 })
-  const transcript = typeof parsed?.transcript === 'string' ? parsed.transcript.trim() : ''
-  return transcript || null
+  const parsed = await visionJson(systemPrompt, userContent, {
+    job: 'calculation look',
+    retries: 4,
+    found: (p) => typeof p?.transcript === 'string' && p.transcript.trim() !== '',
+  })
+  // null: the look could not be done. '': looked, nothing for this question.
+  if (parsed == null) return null
+  return typeof parsed.transcript === 'string' ? parsed.transcript.trim() : ''
 }
 
-// Sends one request to the vision model and returns its parsed JSON reply,
-// or null on any failure. Callers treat null as "the model could not see
-// anything usable" and carry on with what they had.
-// options.retries: how many times a busy reply (per minute limit) is waited
-// out and tried again; options.sleep is only overridden by tests.
-async function visionJson(systemPrompt, userContent, options = {}) {
+// Groq's free tier for qwen/qwen3.8-27b (Groq model and rate limit pages,
+// checked 1 Jan 2027): at most 3 images a request, each image counts as
+// 2,048 input tokens, 8K tokens a minute, 100 requests and 200K tokens a
+// day, and this account also has 1,000 output tokens a minute. A request
+// that asks for more output than that is refused outright ("Request too
+// large"), so waiting never helps it. So: 2 images a request (about 4.1K
+// input tokens plus the prompt), thinking off (reasoning_effort none, so
+// the reply is only the JSON) and output capped under 1,000 tokens.
+export const GROQ_VISION_MAX_IMAGES = Math.min(3, Math.max(1, Number(process.env.GROQ_VISION_MAX_IMAGES) || 2))
+const GROQ_VISION_MAX_TOKENS = Math.min(1000, Math.max(100, Number(process.env.GROQ_VISION_MAX_TOKENS) || 900))
+
+// Pages one look can take in a single go: Gemini's limit when Gemini is
+// available, otherwise Groq's.
+export function lookImageLimit() {
+  return geminiLookReady() ? GEMINI_LOOK_MAX_IMAGES : GROQ_VISION_MAX_IMAGES
+}
+
+// One request to the Groq vision model. Returns the parsed JSON reply, or
+// null on any failure. A per minute limit is waited out (options.retries
+// times); a request too large for a limit is not retried, since the same
+// request would be refused again.
+async function groqVisionOnce(systemPrompt, userContent, options = {}) {
   const retries = options.retries || 0
   const sleep = options.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
   try {
     for (let attempt = 0; ; attempt++) {
-    const res = counted(await fetch(GROQ_API_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model: VISION_MODEL,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userContent },
-        ],
-        response_format: { type: 'json_object' },
-        temperature: 0.1,
-      }),
-    }), { service: 'groq', model: VISION_MODEL, job: options.job || 'vision' })
-    if (!res.ok) {
-      const errText = await res.text()
-      if (res.status === 429 && /per day/i.test(errText)) {
-        const err = new Error(`Groq vision API error (${res.status}): ${errText}`)
-        err.code = AI_DAILY_LIMIT
-        throw err
+      const res = counted(await fetch(GROQ_API_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+        },
+        body: JSON.stringify({
+          model: VISION_MODEL,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userContent },
+          ],
+          response_format: { type: 'json_object' },
+          temperature: 0.1,
+          reasoning_effort: 'none',
+          max_completion_tokens: GROQ_VISION_MAX_TOKENS,
+        }),
+      }), { service: 'groq', model: VISION_MODEL, job: options.job || 'vision' })
+      if (!res.ok) {
+        const errText = await res.text()
+        if (res.status === 429 && /per day/i.test(errText)) {
+          const err = new Error(`Groq vision API error (${res.status}): ${errText}`)
+          err.code = AI_DAILY_LIMIT
+          throw err
+        }
+        const tooLarge = res.status === 413 || /request too large/i.test(errText)
+        if (!tooLarge && attempt < retries && RETRYABLE_STATUSES.has(res.status)) {
+          await sleep(groqWaitMs(errText) ?? retryDelayMs(res, attempt + 1))
+          continue
+        }
+        console.error(`Groq vision API error (${res.status}):`, errText)
+        return null
       }
-      if (attempt < retries && RETRYABLE_STATUSES.has(res.status)) {
-        await sleep(groqWaitMs(errText) ?? retryDelayMs(res, attempt + 1))
-        continue
-      }
-      console.error(`Groq vision API error (${res.status}):`, errText)
-      return null
-    }
-    const data = await res.json()
-    const content = data.choices?.[0]?.message?.content
-    return content ? JSON.parse(content) : null
+      const data = await res.json()
+      const content = data.choices?.[0]?.message?.content
+      return content ? JSON.parse(content) : null
     }
   } catch (err) {
     if (err.code === AI_DAILY_LIMIT) throw err
     console.error('Vision request failed:', err)
     return null
   }
+}
+
+// Sends a look to the vision model and returns its parsed JSON reply, or
+// null when it could not be done. Callers treat null as "not checked".
+// Gemini is tried first with every image in one request. If Gemini is off,
+// spent for the day or fails, the look goes to Groq in groups of
+// GROQ_VISION_MAX_IMAGES images; options.found(parsed) says when a group
+// has what is looked for, so the rest are not sent. If some Groq groups
+// fail and none found anything, the look counts as not checked (null).
+// options.retries: how many times a busy reply is waited out; options.sleep
+// is only overridden by tests.
+async function visionJson(systemPrompt, userContent, options = {}) {
+  const texts = userContent.filter((c) => c.type === 'text').map((c) => c.text)
+  const images = userContent.filter((c) => c.type === 'image_url').map((c) => c.image_url.url)
+  if (geminiLookReady() && images.length <= GEMINI_LOOK_MAX_IMAGES) {
+    try {
+      return await geminiVisionJson(systemPrompt, texts, images, { job: options.job, sleep: options.sleep })
+    } catch (err) {
+      console.warn(`${err.message}; looking with ${VISION_MODEL} instead`)
+    }
+  }
+  const textParts = userContent.filter((c) => c.type !== 'image_url')
+  if (images.length <= GROQ_VISION_MAX_IMAGES) {
+    return groqVisionOnce(systemPrompt, [...textParts, ...images.map((url) => ({ type: 'image_url', image_url: { url } }))], options)
+  }
+  let last = null
+  let failed = false
+  for (let i = 0; i < images.length; i += GROQ_VISION_MAX_IMAGES) {
+    const group = images.slice(i, i + GROQ_VISION_MAX_IMAGES)
+    const parsed = await groqVisionOnce(systemPrompt, [...textParts, ...group.map((url) => ({ type: 'image_url', image_url: { url } }))], options)
+    if (parsed == null) {
+      failed = true
+      continue
+    }
+    if (options.found?.(parsed)) return parsed
+    last = parsed
+  }
+  return failed ? null : last
 }
 
 // Looks at a student's page images for a drawing that answers one question
@@ -903,7 +967,11 @@ Respond with ONLY a JSON object of this exact shape, nothing else:
   const parsed = await visionJson(systemPrompt, [
     { type: 'text', text: `Question (${question?.maxMarks ?? '?'} marks): ${question?.text ?? ''}${pointLines}` },
     ...imageUrls.map((url) => ({ type: 'image_url', image_url: { url } })),
-  ], { job: 'drawing look', retries: 3 })
+  ], {
+    job: 'drawing look',
+    retries: 4,
+    found: (p) => Boolean(p?.present) || (typeof p?.table === 'string' && (p.table.match(/\|/g) || []).length >= 2),
+  })
   if (!parsed) return null
   const drawing = parsed.present && typeof parsed.description === 'string' ? parsed.description.trim() : ''
   const table = typeof parsed.table === 'string' && (parsed.table.match(/\|/g) || []).length >= 2 ? parsed.table.trim() : ''

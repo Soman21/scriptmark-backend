@@ -13,9 +13,9 @@ import { trimForMarking, trimSummary } from '../lib/trimScriptText.js'
 import { withDuplicateFlags, findDuplicates } from '../lib/duplicates.js'
 import { resultRow, RESULT_COLUMNS } from '../lib/resultRows.js'
 import { writeResultsPdf } from '../lib/pdfExport.js'
-import { extractStudentInfo, scoreScriptAgainstGuide, transcribeCalculationFromImage, describeDiagramFromImage, parseClassList, AI_DAILY_LIMIT } from '../lib/groq.js'
+import { extractStudentInfo, scoreScriptAgainstGuide, transcribeCalculationFromImage, describeDiagramFromImage, parseClassList, lookImageLimit, AI_DAILY_LIMIT } from '../lib/groq.js'
 import { checkGuideTotals } from '../lib/markingPoints.js'
-import { lookAtQuestions, reviewDrawnAnswer, diagramText, pageTextsOf, NO_LABELS } from '../lib/visionLook.js'
+import { lookAtQuestions, reviewDrawnAnswer, reviewUnchecked, diagramText, pageTextsOf, NO_LABELS } from '../lib/visionLook.js'
 import { mapLimit } from '../lib/mapLimit.js'
 import { trackUsage, usageSummary } from '../lib/aiUsage.js'
 import { matchRegNumber, mergeClassListEntries, normalizeRegNumber, findUnresolvedScripts } from '../lib/roster.js'
@@ -1431,13 +1431,14 @@ async function markScript(script, guide, session) {
     // request per part. A vision failure just leaves the OCR text.
     // Only the pages where each part is answered are sent, at most 3 per
     // request (see visionLook.js).
-    const { extras, seenById } = await lookAtQuestions({
+    const { extras, seenById, unchecked } = await lookAtQuestions({
       pages: script.pages,
       pageTexts,
       questions: guide.questions,
       transcribe: transcribeCalculationFromImage,
       describe: describeDiagramFromImage,
       isDailyLimit: (err) => err.code === AI_DAILY_LIMIT,
+      maxImages: lookImageLimit,
     })
 
     const byId = new Map(guide.questions.map((q) => [q.id, q]))
@@ -1448,7 +1449,9 @@ async function markScript(script, guide, session) {
       // Drawn answers always go to a human (see reviewDrawnAnswer), and the
       // description is kept with the answer so re marking applies the same
       // label rule without looking at the images again.
-      const out = seen ? reviewDrawnAnswer(r, seen.labelled, q?.countBest) : r
+      const drawn = seen ? reviewDrawnAnswer(r, seen.labelled, q?.countBest) : r
+      // A look that could not be done: marked from the text, so a lecturer checks it.
+      const out = unchecked.has(r.questionId) ? reviewUnchecked(drawn) : drawn
       return {
         ...out,
         ...(working ? { visionTranscript: working } : {}),
